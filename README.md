@@ -34,7 +34,7 @@ The plugin itself runs no tests and sends no test results.
 
 ## What it runs, sends and keeps
 
-The only address the plugin contacts is its MCP server, `https://app.mechaneion.com/mcp`, over HTTPS.
+The plugin contacts only `https://app.mechaneion.com`, over HTTPS: its MCP server, `https://app.mechaneion.com/mcp`, and the spending meter's addresses under `https://app.mechaneion.com/spend/`, described below the list.
 
 - **Signing in** is OAuth 2.0 in your browser, started by Claude Code's `/mcp`, and Claude Code keeps the token it gets.
   The plugin reads no token, key or password from your environment or your files, and asks for none.
@@ -56,13 +56,34 @@ The only address the plugin contacts is its MCP server, `https://app.mechaneion.
 - **A `SessionStart` hook** runs `sh` on `hooks/session-start.sh` through Claude Code's own shell, Git Bash on Windows, at each session's start, after `/clear` and after a compaction.
   It reads the hook's input from Claude Code, or `CLAUDE_CODE_SESSION_ID` when the input names no session, and prints the session's id into the session's context with a line on how to sign in.
   It contacts nothing and writes nothing.
+  A second command at the same moment runs `scripts/spend.mjs statusline`, which writes the status line shim described below and contacts nothing.
 - **A `Stop` hook** calls the server's `commissions_walking_away` tool at each turn's end, with the session's id and whether a `Stop` hook is already running.
   When the session holds Mechaneion work nobody has begun, or project news it has not read and has not been told of, the answer keeps the turn going, once for each, with what it would be walking away from; otherwise it answers nothing.
 - **`/mechaneion:what-needs-doing`** calls three of the server's read-only tools, `commissions_bearings`, `commissions_board` and `owed_list`, and answers from what they say.
 - **`/mechaneion:connect`** is retired: it runs `scripts/connect.sh`, which prints how the plugin connects a repository now and exits 1.
 
-The plugin keeps nothing on your machine; Claude Code keeps the sign-in.
-What Mechaneion keeps of what the server is sent, where it is kept and for how long, is its privacy policy.
+Claude Code keeps the sign-in.
+
+Spending is off until you turn it on in Settings → You on app.mechaneion.com, and until then the plugin's meter keeps no key and sends none of your usage.
+`scripts/spend.mjs headers` runs before `scripts/repository.sh` as the server's `headersHelper`, and while the profile has no meter key it adds one `Mechaneion-Meter-Ask` header to the connection: a fresh random number that names nobody, kept under `mechaneion-spend/asks` inside the profile directory.
+The server keeps that number only while your Spending is on.
+At the end of a turn, with Node.js 20 or newer available, the meter offers the number to `https://app.mechaneion.com/spend/claim` with a random profile id and the SHA-256 digest of a key it has just made.
+While your Spending is off that answers that nobody kept the number, the meter deletes it, and nothing more is sent until a later connection brings a new one.
+Once Spending is on, the server takes the key for that profile and answers which history you chose, and the meter keeps the key in `mechaneion-spend/profile.json`, with its delivery markers beside it.
+With From now on, no turn from before you turned Spending on is sent; with Include past sessions, the meter catches up on the earlier turns Claude Code still keeps.
+It then reports token counts to `https://app.mechaneion.com/spend/turn` as turns finish: identifiers, time and usage numbers.
+Prompts, replies, tool inputs and outputs, files and local paths stay in Claude Code.
+When you turn Spending off, the server refuses the key, the meter deletes it, keeping the profile id and the delivery markers, and the profile goes back to sending only the random number.
+With `MECHANEION_METER_REPOSITORY_ONLY=1` in its environment, the meter sends no number and keeps nothing.
+
+The Claude weekly meter is exposed through Claude Code’s status line input, and Claude Code gives a plugin no way to supply the status line, so you set it once.
+At each session's start the plugin writes a shim to `mechaneion-spend/statusline.mjs` inside the profile directory, a path no plugin update moves, and rewrites it whenever an update moves the plugin.
+Set the status line command to `node ~/.claude/mechaneion-spend/statusline.mjs`, or under `CLAUDE_CONFIG_DIR` if you use one, and it shows the weekly reading and reports it to Spending while Spending is on.
+To keep an existing status line, add `--` and that command in quotes: `node ~/.claude/mechaneion-spend/statusline.mjs -- 'sh ~/.claude/statusline.sh'`.
+The shim runs it through `sh -c`, hands it Claude Code's input unchanged and prints what it prints, and keeps doing so when the plugin is gone, fails, or Spending is off.
+Mechaneion shows the weekly meter as unavailable when the provider supplies no current measurement.
+
+The `Stop` and `SubagentStop` hooks run `scripts/spend.mjs` to report main-session and subagent usage. At `SubagentStart`, the same script explains to a briefed agent how to pair its existing Mechaneion task sign line with its own usage. The paired agent’s usage appears on the commission. Other turns remain in the account’s subscription totals.
 
 ## Privacy and support
 

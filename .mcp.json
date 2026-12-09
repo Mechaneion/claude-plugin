@@ -7,7 +7,7 @@
         "Mechaneion-Folder": "${CLAUDE_PROJECT_DIR}",
         "Mechaneion-Client": "claude-code-plugin"
       },
-      "headersHelper": "sh \"${CLAUDE_PLUGIN_ROOT}/scripts/repository.sh\""
+      "headersHelper": "node \"${CLAUDE_PLUGIN_ROOT}/scripts/spend.mjs\" headers || sh \"${CLAUDE_PLUGIN_ROOT}/scripts/repository.sh\""
     }
   }
 }
