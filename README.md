@@ -61,8 +61,11 @@ The only address the plugin contacts is its MCP server, `https://app.mechaneion.
 - **`/mechaneion:what-needs-doing`** calls three of the server's read-only tools, `commissions_bearings`, `commissions_board` and `owed_list`, and answers from what they say.
 - **`/mechaneion:connect`** is retired: it runs `scripts/connect.sh`, which prints how the plugin connects a repository now and exits 1.
 
-The plugin keeps nothing on your machine; Claude Code keeps the sign-in.
-What Mechaneion keeps of what the server is sent, where it is kept and for how long, is its privacy policy.
+Claude Code keeps the sign-in. Once the plugin connects to a project, its meter enrolls automatically for that local Claude Code profile. The meter keeps a write-only key and delivery markers under `mechaneion-spend` inside the profile directory. With Node.js 20 or newer available, it reports local token counts as turns finish and catches up on earlier turns where Claude Code retained usage. The report sends identifiers, time and usage numbers. Prompts, replies, tool inputs and outputs, files and local paths stay in Claude Code.
+
+The Claude weekly meter is exposed through Claude Code’s status line input. To relay it, set the status line command to `node /path/to/this/plugin/scripts/spend.mjs weekly`. To keep an existing status line, append `--` followed by that command and its arguments. Claude Code keeps the existing display when it runs through this wrapper. Mechaneion shows the weekly meter as unavailable when the provider supplies no current measurement.
+
+The `Stop` and `SubagentStop` hooks run `scripts/spend.mjs` to report main-session and subagent usage. At `SubagentStart`, the same script explains to a briefed agent how to pair its existing Mechaneion task sign line with its own usage. The paired agent’s usage appears on the commission. Other turns remain in the account’s subscription totals.
 
 ## Privacy and support
 
