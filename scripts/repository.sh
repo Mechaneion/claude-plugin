@@ -72,10 +72,6 @@ if [ -z "$dir" ]; then
       stands=$(PATH="$PATH:/usr/sbin" lsof -a -p "$pid" -d cwd -Fn 2>/dev/null | sed -n 's/^n//p' | head -n 1)
     fi
     [ -n "$stands" ] || break
-    if [ "$pid" = "${MECHANEION_HEADER_WRAPPER:-}" ]; then
-      pid=$(ps -o ppid= -p "$pid" 2>/dev/null | tr -d ' ')
-      continue
-    fi
     case $(ps -o comm= -p "$pid" 2>/dev/null | sed 's#^-##; s#.*/##') in
       sh | bash | dash | zsh | ksh | mksh | ash | busybox)
         if [ "$stands" = "$here" ]; then

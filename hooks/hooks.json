@@ -1,5 +1,5 @@
 {
-  "description": "Mechaneion announces the conversation, meters numeric usage and checks for work before a session stops.",
+  "description": "Mechaneion's two hooks: at a session's start it tells the session its own conversation id, which commissions_hello takes; at a turn's end it asks the plugin's own Mechaneion server what the session of this conversation is walking away from.",
   "hooks": {
     "SessionStart": [
       {
@@ -25,33 +25,6 @@
             },
             "timeout": 30,
             "statusMessage": "Asking Mechaneion what this session is walking away from"
-          },
-          {
-            "type": "command",
-            "command": "node \"${CLAUDE_PLUGIN_ROOT}/scripts/spend.mjs\" stop",
-            "timeout": 5
-          }
-        ]
-      }
-    ],
-    "SubagentStop": [
-      {
-        "hooks": [
-          {
-            "type": "command",
-            "command": "node \"${CLAUDE_PLUGIN_ROOT}/scripts/spend.mjs\" stop",
-            "timeout": 5
-          }
-        ]
-      }
-    ],
-    "SubagentStart": [
-      {
-        "hooks": [
-          {
-            "type": "command",
-            "command": "node \"${CLAUDE_PLUGIN_ROOT}/scripts/spend.mjs\" task-agent",
-            "timeout": 5
           }
         ]
       }
