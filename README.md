@@ -78,7 +78,7 @@ With `MECHANEION_METER_REPOSITORY_ONLY=1` in its environment, the meter sends no
 
 The Claude weekly meter is exposed through Claude Code’s status line input, and Claude Code gives a plugin no way to supply the status line, so you set it once.
 At each session's start the plugin writes a shim to `mechaneion-spend/statusline.mjs` inside the profile directory, a path no plugin update moves, and rewrites it whenever an update moves the plugin.
-Set the status line command to `node ~/.claude/mechaneion-spend/statusline.mjs`, or under `CLAUDE_CONFIG_DIR` if you use one, and it shows the weekly reading and reports it to Spending while Spending is on.
+Set the status line command to `node ~/.claude/mechaneion-spend/statusline.mjs`, or under `CLAUDE_CONFIG_DIR` if you use one, and it shows the weekly reading and reports it to Spending while Spending is on, each time the reading changes.
 To keep an existing status line, add `--` and that command in quotes: `node ~/.claude/mechaneion-spend/statusline.mjs -- 'sh ~/.claude/statusline.sh'`.
 The shim runs it through `sh -c`, hands it Claude Code's input unchanged and prints what it prints, and keeps doing so when the plugin is gone, fails, or Spending is off.
 Mechaneion shows the weekly meter as unavailable when the provider supplies no current measurement.

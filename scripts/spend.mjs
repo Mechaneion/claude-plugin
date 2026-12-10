@@ -1,11 +1,11 @@
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { spawn, spawnSync } from 'node:child_process';
-import { createReadStream, realpathSync } from 'node:fs';
+import { createReadStream, existsSync, realpathSync } from 'node:fs';
 import {
   chmod, mkdir, readFile, readdir, realpath, rename, rm, stat, writeFile,
 } from 'node:fs/promises';
 import { homedir } from 'node:os';
-import { basename, isAbsolute, join, relative, resolve, sep } from 'node:path';
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createInterface } from 'node:readline';
 
@@ -28,16 +28,25 @@ const workerHash = (session, worker) => digest(JSON.stringify([session, worker])
  *   folder rather than one file because several sessions share a profile, and the server keeps the ask of whichever
  *   connection talks to it after Spending is turned on. An ask is deleted when a claim with it is refused, when any claim
  *   succeeds, and once it is older than the server keeps it.
- * - `profile.json`: `{id}` once the profile has had a key, and `{id, key, turned_on_at, history}` while its key is live.
+ * - `profile.json`: `{id}` once the profile has had a key, and `{id, key, turned_on_at, history}` while its key is live,
+ *   with `label` once that key has sent the profile's name (`nameProfile`).
  *   No key exists on the machine until a claim succeeds, so none exists before Spending is on. A key saved without a
  *   turn-on moment was enrolled on connect before Spending could be off, and the store revoked every such key, so it is
  *   not live and the profile asks again under the same id.
  * - `seen-<digest>`: how far each transcript was delivered, kept when a key is refused so a later Include past sessions
- *   sends nothing twice.
+ *   sends nothing twice. `seen-<digest>.lock` is held while one scan delivers that transcript, and `catch-up.lock` while
+ *   one scan walks the profile's other transcripts: every turn end in every session and agent starts a scan, and
+ *   scans that overlapped once sent the same turns several times over (44 sends for 16 turns from 4 at once).
+ * - `week.json`: the weekly reading last delivered, its source (the status line), when it was sent,
+ *   and the digest of the key it went under, so the status line, which Claude Code renders on every message update,
+ *   sends a reading only when it changes or once the last send is older than `weekRefresh`.
  */
 const asksRoot = join(meterRoot, 'asks');
 const profilePath = join(meterRoot, 'profile.json');
 const askLife = 24 * 60 * 60 * 1000;
+const weekPath = join(meterRoot, 'week.json');
+/** A delivery lock older than this was left by a scan that died, and the next scan clears it rather than waiting. */
+const lockLife = 10 * 60 * 1000;
 const keyPattern = /^mtr_[0-9a-f]{64}$/u;
 const profileIdPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/u;
 const askPattern = /^ask_[0-9a-f]{64}$/u;
@@ -75,6 +84,26 @@ async function replaceFile(path, text) {
     await rename(temporary, path);
   } finally {
     await rm(temporary, { force: true });
+  }
+}
+
+/**
+ * Runs `work` holding the lock file at `path`, or answers `held` without running it when another process holds it. A
+ * lock older than `lockLife` is cleared for the next caller, never taken over by this one, so two processes that both
+ * found it stale cannot both go on to hold it.
+ */
+async function holding(path, held, work) {
+  try {
+    await writeFile(path, String(process.pid), { mode: 0o600, flag: 'wx' });
+  } catch (error) {
+    const info = error.code === 'EEXIST' ? await stat(path).catch(() => null) : null;
+    if (info !== null && Date.now() - info.mtimeMs > lockLife) await rm(path, { force: true });
+    return held;
+  }
+  try {
+    return await work();
+  } finally {
+    await rm(path, { force: true });
   }
 }
 
@@ -183,11 +212,12 @@ async function claim() {
   }
 }
 
-function repositoryHeaders(cwd) {
+/** What the headers helper prints for `cwd`, or `{}` when it printed nothing usable within `wait` milliseconds. */
+function repositoryHeaders(cwd, wait = 1500) {
   if (process.platform === 'win32') return {};
   const result = spawnSync('sh', [repositoryHelper, ...(cwd ? [cwd] : [])], {
     env: { ...process.env, MECHANEION_HEADER_WRAPPER: String(process.pid) },
-    timeout: 1500, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'],
+    timeout: wait, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'],
   });
   try {
     return JSON.parse(result.stdout ?? '{}');
@@ -226,12 +256,16 @@ function number(usage, key, optional = false) {
   return Number.isSafeInteger(value) && value >= 0 ? value : null;
 }
 
+/** A context-size suffix Claude Code writes after a model id, as in `claude-opus-5-5[1m]`: the model is the id before it. */
+const contextSuffix = /\[[0-9a-z]{1,16}\]$/u;
+
 export function measurements(record, session, worker, place) {
   const message = record?.message;
+  const model = typeof message?.model === 'string' ? message.model.replace(contextSuffix, '') : null;
   if (record?.type !== 'assistant' || !idPattern.test(session) || !idPattern.test(worker)
     || typeof message?.id !== 'string' || !idPattern.test(message.id)
-    || typeof message.model !== 'string' || !modelPattern.test(message.model)
-    || message.model === '<synthetic>' || !message.usage || typeof record.timestamp !== 'string') return null;
+    || model === null || !modelPattern.test(model)
+    || !message.usage || typeof record.timestamp !== 'string') return null;
   const time = new Date(record.timestamp);
   if (!Number.isFinite(time.valueOf())) return null;
   const values = {
@@ -240,7 +274,7 @@ export function measurements(record, session, worker, place) {
     in_repository: place.name,
     in_worker_hash: worker === 'main' ? null : workerHash(session, worker),
     in_provider: 'anthropic',
-    in_model: message.model,
+    in_model: model,
     in_occurred_at: time.toISOString(),
     in_input_tokens: number(message.usage, 'input_tokens'),
     in_output_tokens: number(message.usage, 'output_tokens'),
@@ -250,14 +284,61 @@ export function measurements(record, session, worker, place) {
   return Object.values(values).slice(-4).includes(null) ? null : values;
 }
 
+/** A scan runs detached from any connection, so it waits longer for the helper than a connection can. */
+const scanWait = 10000;
+const unnamed = { hash: null, name: null };
+
+/**
+ * The folder to name a gone working directory's repository from: its nearest ancestor that still exists, when that
+ * ancestor is inside a git repository, or null. A worktree is usually deleted by the time a scan reads the turns made
+ * in it (a task agent's under `.claude/worktrees`, and every one an Include past sessions catch-up reaches), and its
+ * nearest ancestor is then the repository it belonged to or that repository's git directory. A repository whose working
+ * tree holds the home directory is never taken: it holds every folder of the person's, so it names none of them.
+ */
+function enclosingRepository(cwd) {
+  let at = cwd;
+  while (!existsSync(at)) {
+    const up = dirname(at);
+    if (up === at) return null;
+    at = up;
+  }
+  const found = spawnSync('git', ['-C', at, 'rev-parse', '--path-format=absolute', '--git-common-dir'], {
+    timeout: scanWait, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'],
+  });
+  const common = found.status === 0 ? found.stdout.trim() : '';
+  if (!isAbsolute(common)) return null;
+  const tree = basename(common) === '.git' ? dirname(common) : common;
+  // The common directory comes back as a real path, so the home folder is compared by its real path too.
+  let home = resolve(homedir());
+  try {
+    home = realpathSync(home);
+  } catch {
+    // A home folder that cannot be resolved is compared as it is written.
+  }
+  return home === tree || home.startsWith(tree.endsWith(sep) ? tree : tree + sep) ? null : at;
+}
+
+/**
+ * **The repository a turn counts under** (SPEND 1.2): the one the headers helper names for the turn's working directory,
+ * by its remote or else its git directory, which every worktree of it shares, so a worktree counts under its repository
+ * and never as a project of its own. A working directory that is gone is named from `enclosingRepository`, and when
+ * nothing names its repository the turn counts under none, never under the folder's own name. `null` is a helper that
+ * gave no answer, and the transcript then waits for a later scan rather than sending its turns unnamed.
+ */
 function repositoryAt(cwd) {
-  if (typeof cwd !== 'string' || !isAbsolute(cwd)) return { hash: null, name: null };
-  const canonical = process.platform === 'win32'
-    ? `folder:${cwd.replaceAll('\\', '/').toLowerCase().replace(/(?<!^)\/{2,}/gu, '/').replace(/\/$/u, '')}`
-    : repositoryHeaders(cwd)['Mechaneion-Repository'];
-  const name = canonical?.startsWith('local:') ? basename(canonical) :
-    canonical?.startsWith('folder:') || canonical?.startsWith('dir:') || !canonical?.includes('/') ? basename(cwd) : basename(canonical);
-  return { hash: canonical ? digest(canonical) : null, name: repoPattern.test(name) ? name : null };
+  if (typeof cwd !== 'string' || !isAbsolute(cwd)) return unnamed;
+  if (process.platform === 'win32') {
+    const canonical = `folder:${cwd.replaceAll('\\', '/').toLowerCase().replace(/(?<!^)\/{2,}/gu, '/').replace(/\/$/u, '')}`;
+    const name = basename(cwd);
+    return { hash: digest(canonical), name: repoPattern.test(name) ? name : null };
+  }
+  const at = existsSync(cwd) ? cwd : enclosingRepository(cwd);
+  if (at === null) return unnamed;
+  const canonical = repositoryHeaders(at, scanWait)['Mechaneion-Repository'];
+  if (typeof canonical !== 'string' || canonical === '') return null;
+  const name = canonical.startsWith('local:') ? basename(canonical) :
+    canonical.startsWith('dir:') || !canonical.includes('/') ? basename(at) : basename(canonical);
+  return { hash: digest(canonical), name: repoPattern.test(name) ? name : null };
 }
 
 export function weeklyMeasurement(hook, now = new Date()) {
@@ -272,6 +353,7 @@ export function weeklyMeasurement(hook, now = new Date()) {
     in_observed_at: now.toISOString(),
     in_resets_at: end.toISOString(),
     in_used_percent: percentage,
+    in_source: 'statusline',
   };
 }
 
@@ -307,6 +389,11 @@ async function collect(file, root, saved, fallbackCwd) {
   const info = await stat(local);
   if (!info.isFile()) return 'ignored';
   const marker = join(meterRoot, `seen-${digest(local)}`);
+  // Read where delivery got to only while holding the transcript, so a scan never starts from a marker another is moving.
+  return holding(`${marker}.lock`, 'busy', () => deliver(local, info, marker, session, worker, saved, fallbackCwd));
+}
+
+async function deliver(local, info, marker, session, worker, saved, fallbackCwd) {
   const identity = `${info.dev}:${info.ino}`;
   const receipt = await readFile(marker, 'utf8').then(JSON.parse).catch(() => null);
   const offset = receipt?.identity === identity && Number.isSafeInteger(receipt?.offset)
@@ -322,7 +409,13 @@ async function collect(file, root, saved, fallbackCwd) {
       if (record.type !== 'assistant' || !record.message?.usage) continue;
       const cwd = record.cwd ?? fallbackCwd;
       if (!places.has(cwd)) places.set(cwd, repositoryAt(cwd));
-      const row = measurements(record, session, worker, places.get(cwd));
+      const place = places.get(cwd);
+      // The helper gave no answer: send nothing from this transcript and leave it for a later scan.
+      if (place === null) {
+        stream.destroy();
+        return 'unavailable';
+      }
+      const row = measurements(record, session, worker, place);
       // From now on: a turn from before Spending was turned on is read past and never sent.
       if (row !== null && (saved.history === 'past' || row.in_occurred_at >= saved.turned_on_at)) pending.set(row.in_event_id, row);
     } catch {
@@ -351,18 +444,73 @@ async function* transcriptFiles(directory) {
   }
 }
 
+/**
+ * **The profile's name as a person types its config folder** (SPEND 1.3): `~/.claude` or `~/.claude-pleader` for one
+ * under the home folder, and only the folder's own name for one elsewhere, so no path outside the home folder leaves
+ * the machine. Null for a name outside printable ASCII, which is then never sent.
+ */
+function profileLabel() {
+  const inside = relative(resolve(homedir()), profileRoot);
+  // Outside the home folder is a first part that is exactly the parent step, so a folder whose name only starts with two dots is inside it.
+  const label = inside !== '' && !/^\.\.(?:[\\/]|$)/u.test(inside) && !isAbsolute(inside)
+    ? `~/${inside.split(sep).join('/')}` : basename(profileRoot);
+  return /^[ -~]{1,128}$/u.test(label) ? label : null;
+}
+
+/**
+ * Sends the profile's name under its live key when this key has not yet sent that name, and remembers it in
+ * profile.json once sent. A key refused or replaced loses the remembered name with it, so the next key sends it again.
+ */
+async function nameProfile(saved) {
+  const label = profileLabel();
+  if (label === null || (await savedProfile())?.label === label) return;
+  if (await report(saved, 'profile', { in_label: label }) !== 'sent') return;
+  const now = await savedProfile();
+  if (now?.key === saved.key) await writeProfile({ ...now, label });
+}
+
 async function catchUp(preferred, fallbackCwd) {
   const saved = await profile() ?? await claim();
   if (saved === null) return;
+  await nameProfile(saved).catch(() => {});
   const root = await realpath(join(profileRoot, 'projects'));
   const path = preferred === '-' ? null : preferred;
   const first = path ? await collect(path, root, saved, fallbackCwd) : null;
   if (first === 'unavailable' || first === 'refused') return;
-  let processed = 0;
-  for await (const file of transcriptFiles(root)) {
-    const result = await collect(file, root, saved).catch(() => 'ignored');
-    if (result === 'unavailable' || result === 'refused' || (result === 'sent' && ++processed >= 12)) return;
+  // One scan at a time walks the rest; a turn end that finds one walking has delivered its own transcript and is done.
+  await holding(join(meterRoot, 'catch-up.lock'), null, async () => {
+    let processed = 0;
+    for await (const file of transcriptFiles(root)) {
+      const result = await collect(file, root, saved).catch(() => 'ignored');
+      if (result === 'unavailable' || result === 'refused' || (result === 'sent' && ++processed >= 12)) return;
+    }
+  });
+}
+
+/**
+ * How long the status line goes without sending a reading that has not changed. Spending shows how old the newest
+ * reading is, so a reading unchanged for hours is sent again this often, and its age stays true to within it.
+ */
+const weekRefresh = 15 * 60 * 1000;
+
+/**
+ * Sends the weekly reading unless this key already delivered exactly it, from the same source, within `weekRefresh`,
+ * and remembers it once delivered. 'off' when the profile holds no live key, which is Spending off (SPEND 1.5).
+ */
+async function reportWeek(row) {
+  const saved = await profile();
+  if (saved === null) return 'off';
+  const key = digest(saved.key);
+  const last = await readFile(weekPath, 'utf8').then(JSON.parse).catch(() => null);
+  if (last?.key === key && last.source === row.in_source && last.resets_at === row.in_resets_at
+    && last.used_percent === row.in_used_percent && Date.now() - Date.parse(last.sent_at) < weekRefresh) return 'already';
+  const sent = await report(saved, 'week', row);
+  if (sent === 'sent') {
+    await replaceFile(weekPath, JSON.stringify({
+      key, source: row.in_source, resets_at: row.in_resets_at, used_percent: row.in_used_percent, sent_at: new Date().toISOString(),
+    }));
   }
+  return sent;
 }
 
 /*
@@ -479,6 +627,12 @@ async function main() {
   if (operation === 'headers') return headers();
   if (operation === 'scan') return catchUp(first, second);
   if (operation === 'statusline') return installShim();
+  if (operation === 'meter') {
+    // 0.3.3 asked desktop-app sessions to run this; an agent still holding that ask is told plainly it is gone.
+    process.stderr.write('mechaneion meter: the plugin no longer takes a weekly reading from the desktop app. Nothing was sent.\n');
+    process.exitCode = 2;
+    return;
+  }
   const input = await stdin();
   const hook = JSON.parse(input);
   if (operation === 'task-agent') {
@@ -494,7 +648,7 @@ async function main() {
   if (operation === 'weekly') {
     const row = weeklyMeasurement(hook);
     if (row !== null) {
-      await profile().then((saved) => (saved === null ? 'failed' : report(saved, 'week', row))).catch(() => 'failed');
+      await reportWeek(row).catch(() => 'failed');
     }
     if (first === '--' && second) {
       const [file, args, options] = forwarded(process.argv.slice(4));
