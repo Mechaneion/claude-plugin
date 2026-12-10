@@ -36,17 +36,33 @@ const workerHash = (session, worker) => digest(JSON.stringify([session, worker])
  * - `seen-<digest>`: how far each transcript was delivered, kept when a key is refused so a later Include past sessions
  *   sends nothing twice. `seen-<digest>.lock` is held while one scan delivers that transcript, and `catch-up.lock` while
  *   one scan walks the profile's other transcripts: every turn end in every session and agent starts a scan, and
- *   scans that overlapped once sent the same turns several times over (44 sends for 16 turns from 4 at once).
- * - `week.json`: the weekly reading last delivered, its source (the status line), when it was sent,
- *   and the digest of the key it went under, so the status line, which Claude Code renders on every message update,
- *   sends a reading only when it changes or once the last send is older than `weekRefresh`.
+ *   scans that overlapped once sent the same turns several times over (44 sends for 16 turns from 4 at once). The
+ *   marker moves after every batch that landed, to where the first turn not yet sent begins, so a send refused part-way
+ *   through a transcript never sends the turns before it again.
+ * - `catch-up-window.json`: `{at, sent}`, when the current minute of catching up began and how many turns its walks
+ *   have sent, so the walk of the other transcripts sends at most `walkPerMinute` turns a minute however many turn ends
+ *   start one (`catchUp`).
+ *
+ * It keeps no weekly reading: Mechaneion takes none (SPEND 1.3), and the `week.json` a plugin before 0.3.5 kept is
+ * deleted when the SessionStart hook next runs.
  */
 const asksRoot = join(meterRoot, 'asks');
 const profilePath = join(meterRoot, 'profile.json');
 const askLife = 24 * 60 * 60 * 1000;
-const weekPath = join(meterRoot, 'week.json');
+/** What a plugin before 0.3.5 kept of the weekly reading it sent, deleted on sight. */
+const oldWeekPath = join(meterRoot, 'week.json');
 /** A delivery lock older than this was left by a scan that died, and the next scan clears it rather than waiting. */
 const lockLife = 10 * 60 * 1000;
+/**
+ * **How many turns the walk of the profile's other transcripts sends in one minute, and one scan sends of its own.**
+ * A catch-up of past sessions once sent 318 turns in one minute while the store's database restarted (bug BUG-FGQMVE);
+ * 120 a minute is a little over a third of that minute and still catches a profile of thousands of past turns up
+ * within the hour. A turn held back is not lost: its transcript's marker says where sending stopped, and a later scan
+ * starts there.
+ */
+const walkPerMinute = 120;
+const windowLife = 60 * 1000;
+const windowPath = join(meterRoot, 'catch-up-window.json');
 const keyPattern = /^mtr_[0-9a-f]{64}$/u;
 const profileIdPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/u;
 const askPattern = /^ask_[0-9a-f]{64}$/u;
@@ -341,22 +357,6 @@ function repositoryAt(cwd) {
   return { hash: digest(canonical), name: repoPattern.test(name) ? name : null };
 }
 
-export function weeklyMeasurement(hook, now = new Date()) {
-  const meter = hook?.rate_limits?.seven_day;
-  const percentage = meter?.used_percentage;
-  const reset = meter?.resets_at;
-  if (!Number.isFinite(percentage) || percentage < 0 || percentage > 100 || !Number.isSafeInteger(reset)) return null;
-  const end = new Date(reset * 1000);
-  if (!Number.isFinite(end.valueOf()) || end <= now) return null;
-  return {
-    in_provider: 'anthropic',
-    in_observed_at: now.toISOString(),
-    in_resets_at: end.toISOString(),
-    in_used_percent: percentage,
-    in_source: 'statusline',
-  };
-}
-
 /** 'sent', 'refused' (a 401, after which the key is deleted) or 'failed'. */
 async function report(saved, channel, measure) {
   let reply;
@@ -377,7 +377,7 @@ async function report(saved, channel, measure) {
   return 'refused';
 }
 
-async function collect(file, root, saved, fallbackCwd) {
+async function collect(file, root, saved, fallbackCwd, budget) {
   const local = await realpath(file).catch(() => null);
   if (local === null || !local.startsWith(root + sep) || !local.endsWith('.jsonl')) return 'ignored';
   const stem = basename(local, '.jsonl');
@@ -390,20 +390,31 @@ async function collect(file, root, saved, fallbackCwd) {
   if (!info.isFile()) return 'ignored';
   const marker = join(meterRoot, `seen-${digest(local)}`);
   // Read where delivery got to only while holding the transcript, so a scan never starts from a marker another is moving.
-  return holding(`${marker}.lock`, 'busy', () => deliver(local, info, marker, session, worker, saved, fallbackCwd));
+  return holding(`${marker}.lock`, 'busy', () => deliver(local, info, marker, session, worker, saved, fallbackCwd, budget));
 }
 
-async function deliver(local, info, marker, session, worker, saved, fallbackCwd) {
+/**
+ * Sends the transcript's turns from where its marker says delivery got to, at most `budget.left` of them, taking each
+ * one sent off `budget.left`. 'sent' once every turn in it is sent, 'spent' when the budget ran out first, and the
+ * marker then says where the first turn not sent begins.
+ */
+async function deliver(local, info, marker, session, worker, saved, fallbackCwd, budget) {
   const identity = `${info.dev}:${info.ino}`;
   const receipt = await readFile(marker, 'utf8').then(JSON.parse).catch(() => null);
   const offset = receipt?.identity === identity && Number.isSafeInteger(receipt?.offset)
     && receipt.offset >= 0 && receipt.offset <= info.size ? receipt.offset : 0;
   if (offset === info.size) return 'already';
   const pending = new Map();
+  /** Where each pending turn's first line begins, in bytes, for the marker to move to once the turns before it landed. */
+  const begins = new Map();
   const places = new Map();
   const stream = createReadStream(local, { encoding: 'utf8', start: offset, end: info.size - 1 });
   const lines = createInterface({ input: stream, crlfDelay: Infinity });
+  let position = offset;
   for await (const line of lines) {
+    // A line ending in a carriage return as well counts one byte short, which moves the marker earlier, never past a turn.
+    const begin = position;
+    position += Buffer.byteLength(line, 'utf8') + 1;
     try {
       const record = JSON.parse(line);
       if (record.type !== 'assistant' || !record.message?.usage) continue;
@@ -417,17 +428,27 @@ async function deliver(local, info, marker, session, worker, saved, fallbackCwd)
       }
       const row = measurements(record, session, worker, place);
       // From now on: a turn from before Spending was turned on is read past and never sent.
-      if (row !== null && (saved.history === 'past' || row.in_occurred_at >= saved.turned_on_at)) pending.set(row.in_event_id, row);
+      if (row !== null && (saved.history === 'past' || row.in_occurred_at >= saved.turned_on_at)) {
+        pending.set(row.in_event_id, row);
+        if (!begins.has(row.in_event_id)) begins.set(row.in_event_id, begin);
+      }
     } catch {
       // Individual incomplete records can be reread once the transcript grows.
     }
   }
-  const batch = Array.from(pending.values());
+  const all = Array.from(pending.values());
+  const batch = all.slice(0, Math.max(0, budget.left));
   for (let index = 0; index < batch.length; index += 4) {
-    const sent = await Promise.all(batch.slice(index, index + 4).map((row) => report(saved, 'turn', row)));
+    const some = batch.slice(index, index + 4);
+    budget.left -= some.length;
+    const sent = await Promise.all(some.map((row) => report(saved, 'turn', row)));
     if (sent.includes('refused')) return 'refused';
     if (sent.includes('failed')) return 'unavailable';
+    // Every turn before the next one landed: a later scan starts at that turn, whatever happens to the rest of this one.
+    const next = all[index + some.length];
+    if (next !== undefined) await writeFile(marker, JSON.stringify({ identity, offset: begins.get(next.in_event_id) }), { mode: 0o600 });
   }
+  if (batch.length < all.length) return 'spent';
   // Claude appends complete JSONL records before firing Stop. An incomplete final write must be reread.
   const last = createReadStream(local, { start: info.size - 1, end: info.size - 1 });
   for await (const byte of last) {
@@ -475,56 +496,39 @@ async function catchUp(preferred, fallbackCwd) {
   await nameProfile(saved).catch(() => {});
   const root = await realpath(join(profileRoot, 'projects'));
   const path = preferred === '-' ? null : preferred;
-  const first = path ? await collect(path, root, saved, fallbackCwd) : null;
+  const first = path ? await collect(path, root, saved, fallbackCwd, { left: walkPerMinute }) : null;
   if (first === 'unavailable' || first === 'refused') return;
   // One scan at a time walks the rest; a turn end that finds one walking has delivered its own transcript and is done.
   await holding(join(meterRoot, 'catch-up.lock'), null, async () => {
-    let processed = 0;
-    for await (const file of transcriptFiles(root)) {
-      const result = await collect(file, root, saved).catch(() => 'ignored');
-      if (result === 'unavailable' || result === 'refused' || (result === 'sent' && ++processed >= 12)) return;
+    // The walks of one minute share `walkPerMinute` turns between them (bug BUG-FGQMVE).
+    const now = Date.now();
+    const kept = await readFile(windowPath, 'utf8').then(JSON.parse).catch(() => null);
+    const open = Number.isFinite(kept?.at) && Number.isSafeInteger(kept?.sent) && kept.at <= now && now - kept.at < windowLife;
+    const window = open ? { at: kept.at, sent: kept.sent } : { at: now, sent: 0 };
+    const budget = { left: walkPerMinute - window.sent };
+    if (budget.left <= 0) return;
+    try {
+      let processed = 0;
+      for await (const file of transcriptFiles(root)) {
+        const result = await collect(file, root, saved, undefined, budget).catch(() => 'ignored');
+        if (result === 'unavailable' || result === 'refused' || result === 'spent' || budget.left <= 0
+          || (result === 'sent' && ++processed >= 12)) return;
+      }
+    } finally {
+      await replaceFile(windowPath, JSON.stringify({ at: window.at, sent: walkPerMinute - budget.left })).catch(() => {});
     }
   });
 }
 
-/**
- * How long the status line goes without sending a reading that has not changed. Spending shows how old the newest
- * reading is, so a reading unchanged for hours is sent again this often, and its age stays true to within it.
- */
-const weekRefresh = 15 * 60 * 1000;
-
-/**
- * Sends the weekly reading unless this key already delivered exactly it, from the same source, within `weekRefresh`,
- * and remembers it once delivered. 'off' when the profile holds no live key, which is Spending off (SPEND 1.5).
- */
-async function reportWeek(row) {
-  const saved = await profile();
-  if (saved === null) return 'off';
-  const key = digest(saved.key);
-  const last = await readFile(weekPath, 'utf8').then(JSON.parse).catch(() => null);
-  if (last?.key === key && last.source === row.in_source && last.resets_at === row.in_resets_at
-    && last.used_percent === row.in_used_percent && Date.now() - Date.parse(last.sent_at) < weekRefresh) return 'already';
-  const sent = await report(saved, 'week', row);
-  if (sent === 'sent') {
-    await replaceFile(weekPath, JSON.stringify({
-      key, source: row.in_source, resets_at: row.in_resets_at, used_percent: row.in_used_percent, sent_at: new Date().toISOString(),
-    }));
-  }
-  return sent;
-}
-
 /*
- * **The status line shim** (SPEND 1.3): Claude Code gives a plugin no way to supply the status line, runs the status
- * line command in a shell, and moves the plugin's folder on every update, so a status line naming this file stops
- * reporting at the first update. The SessionStart hook therefore writes `statusline.mjs` into `mechaneion-spend` in the
- * profile directory, a path no update moves, naming the plugin's current `spend.mjs`, and rewrites it whenever that
- * changes. The person sets the status line once, to `node <that path> -- '<their existing status line command>'`.
- *
- * The shim runs the existing command itself, never through this file, handing it Claude Code's input unchanged and
- * printing what it prints, so the existing status line keeps showing when the plugin is gone, fails, or Spending is off.
- * Beside it, it runs `spend.mjs weekly`, which reports the reading while the profile has a live key; with no command
- * after `--` it prints that reading instead. `relay` and `forwarded` are copied into the shim from their source here,
- * so it carries no import of this file.
+ * **The status line shim, which reads nothing now** (SPEND 1.3: *"Mechaneion takes no weekly reading at all, from the
+ * status line or the app"*). Plugins 0.3.2 to 0.3.4 wrote `statusline.mjs` into `mechaneion-spend` in the profile
+ * directory and asked the person to set their status line to `node <that path> -- '<their existing status line
+ * command>'`, so it could report the weekly reading. A status line set that way stays set when the plugin stops taking
+ * the reading, so the SessionStart hook rewrites a shim it finds, and never writes one where there is none: the shim
+ * runs the existing command, handing it Claude Code's input unchanged and printing what it prints, and with no command
+ * after `--` it prints one line saying the status line can be set back. `relay` and `forwarded` are copied into the
+ * shim from their source here, so it carries no import of this file.
  */
 function relay(file, args, input, options = {}) {
   return new Promise((done) => {
@@ -557,15 +561,14 @@ function forwarded(command) {
 
 const shimPath = join(meterRoot, 'statusline.mjs');
 
-function shimSource() {
-  return `// Mechaneion's status line shim (SPEND 1.3), written by the Mechaneion plugin's SessionStart hook and rewritten
-// whenever the plugin's folder changes: edits here are lost. Set the status line once to
-//   node ${shimPath} -- '<your existing status line command>'
-// and it keeps the weekly meter current across plugin updates, printing what the existing command prints.
-import { spawn } from 'node:child_process';
-import { existsSync } from 'node:fs';
+/** What the shim prints when the status line names no command of the person's own after `--`. */
+export const SHIM_NOTICE = 'Mechaneion no longer uses the status line. Remove it from your Claude Code settings.';
 
-const plugin = ${JSON.stringify(script)};
+function shimSource() {
+  return `// Mechaneion's old status line shim, rewritten by the Mechaneion plugin's SessionStart hook: edits here are lost.
+// Mechaneion takes no weekly reading any more (SPEND 1.3), so this only runs the status line command given after --,
+// printing what it prints. Set your status line back to that command, and delete this file.
+import { spawn } from 'node:child_process';
 
 ${relay.toString()}
 
@@ -576,20 +579,24 @@ const command = args[0] === '--' ? args.slice(1) : [];
 const chunks = [];
 for await (const chunk of process.stdin) chunks.push(chunk);
 const input = Buffer.concat(chunks);
-const forward = command.length > 0 ? forwarded(command) : null;
-const [shown, reading] = await Promise.all([
-  forward ? relay(forward[0], forward[1], input, forward[2]) : null,
-  existsSync(plugin) ? relay(process.execPath, [plugin, 'weekly'], input) : null,
-]);
-const out = forward ? shown : reading;
-if (out && out.length > 0) process.stdout.write(out);
+if (command.length === 0) {
+  process.stdout.write(${JSON.stringify(`${SHIM_NOTICE}
+`)});
+} else {
+  const forward = forwarded(command);
+  const out = await relay(forward[0], forward[1], input, forward[2]);
+  if (out.length > 0) process.stdout.write(out);
+}
 `;
 }
 
-async function installShim() {
+/** Rewrites a shim an older plugin wrote, so a status line still naming it reads nothing; writes none where there is none. */
+async function rewriteShim() {
+  await rm(oldWeekPath, { force: true });
+  const was = await readFile(shimPath, 'utf8').catch(() => null);
+  if (was === null) return;
   const source = shimSource();
-  if (await readFile(shimPath, 'utf8').catch(() => null) === source) return;
-  await replaceFile(shimPath, source);
+  if (was !== source) await replaceFile(shimPath, source);
 }
 
 async function stdin() {
@@ -626,10 +633,10 @@ async function main() {
   if (operation === 'bind') return bind(process.argv.slice(3));
   if (operation === 'headers') return headers();
   if (operation === 'scan') return catchUp(first, second);
-  if (operation === 'statusline') return installShim();
-  if (operation === 'meter') {
-    // 0.3.3 asked desktop-app sessions to run this; an agent still holding that ask is told plainly it is gone.
-    process.stderr.write('mechaneion meter: the plugin no longer takes a weekly reading from the desktop app. Nothing was sent.\n');
+  if (operation === 'statusline') return rewriteShim();
+  if (operation === 'meter' || operation === 'weekly') {
+    // 0.3.3 asked desktop-app sessions to run `meter`, and shims from 0.3.2 to 0.3.4 run `weekly`: both are told it is gone.
+    process.stderr.write('mechaneion meter: Mechaneion takes no weekly reading (SPEND 1.3). Nothing was sent.\n');
     process.exitCode = 2;
     return;
   }
@@ -643,19 +650,6 @@ async function main() {
         additionalContext: `If your Mechaneion task brief includes a task sign line, run node ${JSON.stringify(script)} bind ${hook.session_id} ${hook.agent_id} SIGN_URL SIGN_SECRET once with the URL and bearer from that line. Use the ordinary sign line too when requested, including if usage assignment is unavailable. Use only a sign line for the task you were started on.`,
       },
     }));
-    return;
-  }
-  if (operation === 'weekly') {
-    const row = weeklyMeasurement(hook);
-    if (row !== null) {
-      await reportWeek(row).catch(() => 'failed');
-    }
-    if (first === '--' && second) {
-      const [file, args, options] = forwarded(process.argv.slice(4));
-      process.stdout.write(await relay(file, args, input, options));
-    } else if (row !== null) {
-      process.stdout.write(`Claude weekly usage ${row.in_used_percent}%\n`);
-    }
     return;
   }
   if (operation === 'stop') {
