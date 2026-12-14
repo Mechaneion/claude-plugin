@@ -73,6 +73,7 @@ Once Spending is on, the server takes the key for that profile and answers which
 With From now on, no turn from before you turned Spending on is sent; with Include past sessions, the meter catches up on the earlier turns Claude Code still keeps.
 It then reports token counts to `https://app.mechaneion.com/spend/turn` as turns finish: identifiers, time and usage numbers.
 Since 0.3.6 a send refused part-way through a transcript never makes the meter send again the turns before it that landed, and catching up on past sessions sends at most 120 turns a minute, leaving the rest for later minutes.
+Since 0.3.7 the meter sends up to 50 turns in one request, which the server keeps whole or not at all, and moves its delivery marker only past a request the server said it kept; against a server from before then it sends one turn a request, as before.
 Prompts, replies, tool inputs and outputs, files and local paths stay in Claude Code.
 When you turn Spending off, the server refuses the key, the meter deletes it, keeping the profile id and the delivery markers, and the profile goes back to sending only the random number.
 With `MECHANEION_METER_REPOSITORY_ONLY=1` in its environment, the meter sends no number and keeps nothing.

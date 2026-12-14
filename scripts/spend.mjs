@@ -62,6 +62,15 @@ const lockLife = 10 * 60 * 1000;
  */
 const walkPerMinute = 120;
 const windowLife = 60 * 1000;
+/**
+ * **How many turns one request to `/spend/turn` carries**: the most the app takes in one batch (`SPEND_BATCH_LIMIT` in
+ * packages/remote/src/spend.ts). A catch-up once made one request a turn, the store's heaviest caller; a batch is one
+ * request, kept whole or not at all, so the marker moves only past a batch the app said it kept. `batching` turns false
+ * for the rest of a scan the first time the app cannot read a batch, as a Worker from before batching cannot, and the
+ * scan then sends one turn a request, four at a time, as plugins before 0.3.7 did.
+ */
+const batchSize = 50;
+let batching = true;
 const windowPath = join(meterRoot, 'catch-up-window.json');
 const keyPattern = /^mtr_[0-9a-f]{64}$/u;
 const profileIdPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/u;
@@ -357,7 +366,10 @@ function repositoryAt(cwd) {
   return { hash: digest(canonical), name: repoPattern.test(name) ? name : null };
 }
 
-/** 'sent', 'refused' (a 401, after which the key is deleted) or 'failed'. */
+/**
+ * 'sent', 'refused' (a 401, after which the key is deleted), 'unread' (a 400: the app could not take what was sent, which
+ * for a batch is a Worker from before batching) or 'failed'. A batch is given longer, since the store keeps each turn in it.
+ */
 async function report(saved, channel, measure) {
   let reply;
   try {
@@ -366,12 +378,13 @@ async function report(saved, channel, measure) {
       headers: { 'Content-Type': 'application/json', 'x-mechaneion-meter': saved.key },
       body: JSON.stringify(measure),
       redirect: 'error',
-      signal: AbortSignal.timeout(3000),
+      signal: AbortSignal.timeout(Array.isArray(measure) ? 10000 : 3000),
     });
   } catch {
     return 'failed';
   }
   if (reply.status === 204) return 'sent';
+  if (reply.status === 400) return 'unread';
   if (reply.status !== 401) return 'failed';
   await dropKey(saved.key).catch(() => {});
   return 'refused';
@@ -438,14 +451,22 @@ async function deliver(local, info, marker, session, worker, saved, fallbackCwd,
   }
   const all = Array.from(pending.values());
   const batch = all.slice(0, Math.max(0, budget.left));
-  for (let index = 0; index < batch.length; index += 4) {
-    const some = batch.slice(index, index + 4);
+  for (let index = 0; index < batch.length;) {
+    const some = batch.slice(index, index + (batching ? batchSize : 4));
     budget.left -= some.length;
-    const sent = await Promise.all(some.map((row) => report(saved, 'turn', row)));
+    let sent = batching ? [await report(saved, 'turn', some)] : [];
+    // A Worker from before batching cannot read an array: this scan sends one turn a request from here on.
+    if (sent[0] === 'unread') {
+      batching = false;
+      budget.left += some.length;
+      continue;
+    }
+    if (!batching) sent = await Promise.all(some.map((row) => report(saved, 'turn', row)));
     if (sent.includes('refused')) return 'refused';
-    if (sent.includes('failed')) return 'unavailable';
+    if (sent.some((one) => one !== 'sent')) return 'unavailable';
+    index += some.length;
     // Every turn before the next one landed: a later scan starts at that turn, whatever happens to the rest of this one.
-    const next = all[index + some.length];
+    const next = all[index];
     if (next !== undefined) await writeFile(marker, JSON.stringify({ identity, offset: begins.get(next.in_event_id) }), { mode: 0o600 });
   }
   if (batch.length < all.length) return 'spent';
